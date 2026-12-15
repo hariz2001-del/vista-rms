@@ -5,14 +5,8 @@ import { dateTimeText } from '../data/roster-api.ts'
 import { errorText, useLoad } from '../data/team-api.ts'
 import { apiRequest } from '../lib/http.ts'
 
-/**
- * Sarang AI: the bookkeeping assistant on Telegram (a Hermes agent). Here the
- * owner makes the key it signs in with and lists who may talk to it. The API
- * enforces both on every call; the assistant cannot widen them itself.
- */
-
 type AgentRole = 'OWNER' | 'BOOKKEEPER' | 'VIEWER'
-type AgentKey = { id: string; label: string; createdAt: string; lastUsedAt: string | null; revokedAt: string | null }
+type AgentKey = { id: string; label: string; createdAt: string; lastUsedAt: string | null; revokedAt: string | null; directRole: AgentRole | null }
 type AgentUser = { id: string; telegramUserId: string; name: string; role: AgentRole; isActive: boolean }
 type AgentSetup = { keys: AgentKey[]; users: AgentUser[]; openReceipts: number }
 
@@ -24,7 +18,8 @@ const ROLES: Array<{ value: AgentRole; label: string; hint: string }> = [
 
 const agentApi = {
   load: () => apiRequest<AgentSetup>('GET', '/rms/agent'),
-  createKey: (label: string) => apiRequest<{ id: string; key: string }>('POST', '/rms/agent/keys', { label }),
+  createDirectKey: (role: AgentRole) => apiRequest<{ id: string; key: string }>('POST', '/rms/agent/direct-key', { label: 'ChatGPT', role }),
+  retireTelegram: () => apiRequest('POST', '/rms/agent/telegram/retire'),
   revokeKey: (id: string) => apiRequest('POST', `/rms/agent/keys/${id}/revoke`),
   addUser: (body: { telegramUserId: string; name: string; role: AgentRole }) => apiRequest('POST', '/rms/agent/users', body),
   updateUser: (id: string, body: Partial<Pick<AgentUser, 'name' | 'role' | 'isActive'>>) => apiRequest('PATCH', `/rms/agent/users/${id}`, body),
@@ -38,6 +33,10 @@ export function SarangAiPanel() {
   const [telegramUserId, setTelegramUserId] = useState('')
   const [name, setName] = useState('')
   const [role, setRole] = useState<AgentRole>('BOOKKEEPER')
+  const [directRole, setDirectRole] = useState<AgentRole>('BOOKKEEPER')
+  const [creatingKey, setCreatingKey] = useState(false)
+  const directKey = data?.keys.find((key) => key.directRole && !key.revokedAt)
+  const hasActiveTelegram = data?.keys.some((key) => !key.directRole && !key.revokedAt)
 
   async function run(action: () => Promise<unknown>) {
     setProblem(null)
@@ -52,15 +51,17 @@ export function SarangAiPanel() {
   }
 
   async function makeKey() {
-    if (data?.keys.some((key) => !key.revokedAt) && !window.confirm('Make another key? The current one keeps working until you revoke it.')) return
     setProblem(null)
+    setCreatingKey(true)
     try {
-      const made = await agentApi.createKey('Sarang Hermes')
+      const made = await agentApi.createDirectKey(directRole)
       setFresh(made.key)
       setCopied(false)
       reload()
     } catch (caught) {
       setProblem(errorText(caught))
+    } finally {
+      setCreatingKey(false)
     }
   }
 
@@ -75,8 +76,8 @@ export function SarangAiPanel() {
   return (
     <Panel>
       <SectionHeading
-        title="Sarang AI"
-        hint="The bookkeeping assistant on Telegram. It signs in with the key below, and only answers the Telegram accounts listed here — each limited to its role."
+        title="Agent connections"
+        hint="Connect ChatGPT directly to Vista with a key tied to one role."
       />
       {error && !data ? <p className="text-sm font-bold text-serious">{error}</p> : null}
       {problem ? (
@@ -94,10 +95,10 @@ export function SarangAiPanel() {
           ) : null}
 
           <section className="space-y-2">
-            <h3 className="text-sm font-black uppercase tracking-wider text-muted">Key</h3>
+            <h3 className="text-sm font-black uppercase tracking-wider text-muted">Access keys</h3>
             {fresh ? (
               <div className="space-y-2 border-2 border-rail bg-surface p-3">
-                <p className="text-sm font-bold">Copy this key now — it is shown only once. Put it in the Sarang Hermes .env as VISTA_AGENT_KEY.</p>
+                <p className="text-sm font-bold">Copy this key to the Codex Cloud vault as VISTA_DIRECT_AGENT_KEY. Vista shows it once.</p>
                 <div className="flex flex-wrap items-center gap-2">
                   <code className="min-w-0 flex-1 break-all bg-canvas px-2 py-1 font-mono text-xs">{fresh}</code>
                   <button
@@ -121,6 +122,7 @@ export function SarangAiPanel() {
                   <KeyRound aria-hidden="true" className="size-4 text-muted" />
                   <span className="min-w-0 flex-1">
                     <span className="font-bold">{key.label}</span>
+                    <span className="block text-xs text-muted">{key.directRole ? `Direct · ${ROLES.find((option) => option.value === key.directRole)?.label}` : 'Telegram'}</span>
                     <span className="block text-xs text-muted">
                       Made {dateTimeText(key.createdAt)}
                       {key.lastUsedAt ? ` · last used ${dateTimeText(key.lastUsedAt)}` : ' · not used yet'}
@@ -132,7 +134,7 @@ export function SarangAiPanel() {
                     <button
                       type="button"
                       onClick={() => {
-                        if (window.confirm('Revoke this key? Sarang AI stops working until it has a new one.')) void run(() => agentApi.revokeKey(key.id))
+                        if (window.confirm('Revoke this key and disconnect every client using it?')) void run(() => agentApi.revokeKey(key.id))
                       }}
                       className="min-h-9 border border-critical/40 px-3 text-xs font-bold text-critical"
                     >
@@ -142,13 +144,30 @@ export function SarangAiPanel() {
                 </li>
               ))}
             </ul>
-            <button type="button" onClick={() => void makeKey()} className="vista-button-secondary flex min-h-11 items-center gap-2">
-              <Plus aria-hidden="true" className="size-4" /> {data.keys.length === 0 ? 'Make the key' : 'Make a new key'}
-            </button>
+            {directKey ? null : (
+              <div className="flex flex-wrap items-end gap-2">
+                <label>
+                  <span className="vista-field-label">ChatGPT role</span>
+                  <select value={directRole} onChange={(event) => setDirectRole(event.target.value as AgentRole)} className="vista-control mt-1 block min-h-11 px-2">
+                    {ROLES.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </select>
+                </label>
+                <button type="button" disabled={creatingKey} onClick={() => void makeKey()} className="vista-button-secondary flex min-h-11 items-center gap-2 disabled:opacity-50">
+                  <Plus aria-hidden="true" className="size-4" /> {creatingKey ? 'Creating…' : 'Create ChatGPT key'}
+                </button>
+              </div>
+            )}
+            {hasActiveTelegram && directKey?.lastUsedAt ? (
+              <button type="button" className="min-h-9 border border-critical/40 px-3 text-xs font-bold text-critical" onClick={() => {
+                if (window.confirm('Disconnect Chopper and all Telegram clients from this business? Finish any pending receipt work before continuing.')) void run(() => agentApi.retireTelegram())
+              }}>
+                Disconnect Telegram
+              </button>
+            ) : null}
           </section>
 
-          <section className="space-y-2">
-            <h3 className="text-sm font-black uppercase tracking-wider text-muted">Who may use it</h3>
+          {hasActiveTelegram ? <details className="space-y-2">
+            <summary className="cursor-pointer text-sm font-black uppercase tracking-wider text-muted">Telegram access</summary>
             {data.users.length === 0 ? (
               <p className="text-sm text-muted">Nobody yet. Add your own Telegram account first (message @userinfobot on Telegram for your number).</p>
             ) : (
@@ -212,7 +231,7 @@ export function SarangAiPanel() {
               </button>
             </form>
             <p className="text-xs text-muted">{ROLES.map((option) => `${option.label}: ${option.hint}.`).join(' ')}</p>
-          </section>
+          </details> : null}
         </div>
       ) : null}
     </Panel>
